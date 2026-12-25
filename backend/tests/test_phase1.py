@@ -63,6 +63,81 @@ async def test_malformed_job_id_returns_404_not_500():
     assert e.value.status_code == 404
 
 
+def _fake_stream_db(monkeypatch, job_statuses, event_rows=()):
+    """Stub db.pool for job_stream: job_statuses is a list of statuses returned
+    by successive job lookups (None = no such job; last value repeats)."""
+    from app import main
+
+    statuses = list(job_statuses)
+
+    class _Con:
+        async def fetch(self, query, job_id, last_id):
+            return [r for r in event_rows if r["id"] > last_id]
+
+        async def fetchrow(self, query, job_id):
+            status = statuses.pop(0) if len(statuses) > 1 else statuses[0]
+            if status is None:
+                return None
+            return {"status": status, "last_error": "boom"}
+
+    class _Acquire:
+        async def __aenter__(self):
+            return _Con()
+
+        async def __aexit__(self, *a):
+            return False
+
+    class _Pool:
+        def acquire(self):
+            return _Acquire()
+
+    async def fake_pool():
+        return _Pool()
+
+    monkeypatch.setattr(main.db, "pool", fake_pool)
+
+
+class _FakeRequest:
+    headers = {}
+
+    async def is_disconnected(self):
+        return False
+
+
+async def test_job_stream_unknown_job_returns_404(monkeypatch):
+    import uuid
+
+    from app.main import job_stream
+
+    _fake_stream_db(monkeypatch, [None])
+    with pytest.raises(HTTPException) as e:
+        await job_stream(str(uuid.uuid4()), request=_FakeRequest())
+    assert e.value.status_code == 404
+
+
+async def test_job_stream_error_job_closes_with_error_event(monkeypatch):
+    import asyncio
+    import json
+    import uuid
+
+    from app.main import job_stream
+
+    rows = [{"id": 1, "event": "stage", "data": '{"stage": "INTAKE"}',
+             "created_at": "2026-12-25 00:00:00"}]
+    # Already errored, and separately: errors while the stream is open.
+    for statuses in (["error"], ["running", "error"]):
+        _fake_stream_db(monkeypatch, statuses, rows)
+        resp = await job_stream(str(uuid.uuid4()), request=_FakeRequest())
+
+        async def collect():
+            return [chunk async for chunk in resp.body_iterator]
+
+        chunks = await asyncio.wait_for(collect(), timeout=3)
+        payloads = [json.loads(c.split("data: ", 1)[1]) for c in chunks]
+        assert [p["event"] for p in payloads] == ["stage", "error"]
+        assert payloads[-1]["data"]["error"]
+
+
 # --- S0 intake -----------------------------------------------------------------
 async def test_s0_url_strips_html(monkeypatch):
     from app.pipeline import s0_intake

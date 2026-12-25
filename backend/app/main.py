@@ -101,10 +101,16 @@ async def job_events(job_id: str):
 async def job_stream(job_id: str, request: Request):
     """SSE stream of events_log rows for the live investigation UI. Sets the SSE `id:`
     field so EventSource reconnects resume gaplessly via Last-Event-ID. Closes after
-    a verdict/terminal event. ponytail: 500ms DB poll loop; LISTEN/NOTIFY if load matters."""
+    a verdict/terminal event, or with an error event if the job failed without one.
+    Unknown jobs 404 instead of streaming forever.
+    ponytail: 500ms DB poll loop; LISTEN/NOTIFY if load matters."""
     try:
         uuid.UUID(job_id)
     except ValueError:
+        raise HTTPException(404, "job not found")
+    async with (await db.pool()).acquire() as con:
+        job = await con.fetchrow("select status from jobs where id = $1::uuid", job_id)
+    if job is None:
         raise HTTPException(404, "job not found")
     last_event_id = request.headers.get("last-event-id", "")
     start_id = int(last_event_id) if last_event_id.isdigit() else 0
@@ -114,12 +120,25 @@ async def job_stream(job_id: str, request: Request):
         while not done:
             if await request.is_disconnected():
                 return
+            failed = False
             async with (await db.pool()).acquire() as con:
                 rows = await con.fetch(
                     "select id, event, data, created_at from events_log"
                     " where job_id = $1::uuid and id > $2 order by id",
                     job_id, last_id,
                 )
+                if not any(r["event"] in ("verdict", "terminal") for r in rows):
+                    job = await con.fetchrow(
+                        "select status from jobs where id = $1::uuid", job_id)
+                    failed = job is not None and job["status"] == "error"
+                    if failed:
+                        # Drain events written just before the job was marked
+                        # error but after the fetch above.
+                        rows += await con.fetch(
+                            "select id, event, data, created_at from events_log"
+                            " where job_id = $1::uuid and id > $2 order by id",
+                            job_id, rows[-1]["id"] if rows else last_id,
+                        )
             for r in rows:
                 last_id = r["id"]
                 done = done or r["event"] in ("verdict", "terminal")
@@ -128,6 +147,13 @@ async def job_stream(job_id: str, request: Request):
                     "data": json.loads(r["data"]), "created_at": str(r["created_at"]),
                 })
                 yield f"id: {r['id']}\ndata: {payload}\n\n"
+            if failed and not done:
+                payload = json.dumps({
+                    "id": None, "event": "error",
+                    "data": {"error": "job failed"}, "created_at": None,
+                })
+                yield f"data: {payload}\n\n"
+                return
             if not done:
                 await asyncio.sleep(0.5)
 
